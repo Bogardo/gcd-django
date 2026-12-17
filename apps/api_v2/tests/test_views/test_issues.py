@@ -398,7 +398,7 @@ def test_issue_list_queryset_uses_id_based_series_ordering():
 
 
 def test_issue_list_queryset_uses_modified_ordering_for_delta_filters():
-    """Modified delta requests switch to an index-friendly ordering."""
+    """Modified delta requests sort by the public timestamp, then ID."""
     view = IssueViewSet()
     request = APIRequestFactory().get(
         '/api/v2/issues/',
@@ -409,7 +409,7 @@ def test_issue_list_queryset_uses_modified_ordering_for_delta_filters():
 
     queryset = view.get_queryset()
 
-    assert queryset.query.order_by == ('modified', 'id')
+    assert queryset.query.order_by == ('api_modified', 'id')
 
 
 def test_issue_list_queryset_uses_variant_ordering_for_variant_filter():

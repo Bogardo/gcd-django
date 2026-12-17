@@ -15,6 +15,7 @@ from rest_framework import serializers
 
 from apps.api_v2.serializers.schema_types import IdNameReferenceSerializer
 from apps.api_v2.utils.credits import collect_credit_strings
+from apps.api_v2.utils.issue_modified import issue_modified
 from apps.gcd.models import Issue, Story
 
 
@@ -203,6 +204,18 @@ class IssueStorySerializer(serializers.ModelSerializer):
         )
 
 
+class IssueModifiedField(serializers.DateTimeField):
+    """Read the annotated timestamp, also for standalone serializers."""
+
+    def get_attribute(self, instance):
+        """Look up timestamps only for unannotated instances."""
+        if hasattr(instance, 'api_modified'):
+            return instance.api_modified
+        return Issue.objects.values_list(issue_modified(), flat=True).get(
+            pk=instance.pk
+        )
+
+
 class IssueListSerializer(serializers.ModelSerializer):
     """Serialize issue list responses for the v2 public API."""
 
@@ -218,6 +231,10 @@ class IssueListSerializer(serializers.ModelSerializer):
         many=True,
         read_only=True,
         slug_field='name',
+    )
+    modified = IssueModifiedField(
+        read_only=True,
+        help_text='Latest issue or cover change, including cover removals.',
     )
     cover_url = serializers.SerializerMethodField()
 

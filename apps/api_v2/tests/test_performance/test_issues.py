@@ -5,6 +5,7 @@
 
 from decimal import Decimal
 
+import pytest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -138,9 +139,35 @@ def test_issue_list_variant_cover_query_count(api_client, series):
     assert response.data['count'] == 3
     assert response.data['results'][1]['id'] == first_variant.pk
     assert response.data['results'][2]['id'] == second_variant.pk
+    # Count the two standalone prefetches, excluding timestamp subqueries.
     cover_queries = [
         query['sql']
         for query in context.captured_queries
-        if 'FROM `gcd_cover`' in query['sql']
+        if query['sql'].startswith('SELECT `gcd_cover`.`id`')
     ]
     assert len(cover_queries) == 2
+
+
+@pytest.mark.parametrize('page', [1, 2])
+def test_issue_sync_query_count(api_client, series, page):
+    """A delta page includes the cutoff in the page query."""
+    for n in range(1, 6):
+        _create_issue(series, number=str(n), sort_code=n)
+    params = {
+        'modified__gte': '2000-01-01T00:00:00Z',
+        'page_size': 2,
+        'page': page,
+    }
+    url = reverse('api-v2-issue-list')
+    with CaptureQueriesContext(connection) as context:
+        response = api_client.get(url, params)
+    assert response.status_code == 200
+    assert response.data['next']
+    assert len(context) == 7
+
+    with CaptureQueriesContext(connection) as context:
+        cached = api_client.get(
+            url, params, HTTP_IF_NONE_MATCH=response['ETag']
+        )
+    assert cached.status_code == 304
+    assert len(context) == 1

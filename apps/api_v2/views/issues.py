@@ -19,9 +19,14 @@ from apps.api_v2.serializers.issues import (
     IssueListSerializer,
 )
 from apps.api_v2.utils.conditional import (
+    cached_last_modified,
     condition,
-    make_etag,
-    make_last_modified,
+    etag_from_last_modified,
+)
+from apps.api_v2.utils.issue_modified import (
+    issue_modified,
+    latest_issue_change,
+    materialized_ids,
 )
 from apps.api_v2.views import GCDBaseViewSet
 from apps.gcd.models import (
@@ -34,23 +39,35 @@ from apps.gcd.models import (
 )
 
 
-def _issue_filter_queryset(request, *, pk=None, **kwargs):
-    """Return the issue queryset scoped by request query params."""
-    del pk, kwargs
-    return IssueFilterSet(
-        request.GET,
-        queryset=Issue.objects.all(),
-    ).qs
+def _issue_timestamp(request, *, pk=None, **kwargs):
+    """Use the same issue timestamps for the response and its validators."""
+    qs = Issue.objects.filter(deleted=False).annotate(
+        api_modified=issue_modified()
+    )
+    filters = IssueFilterSet(request.GET, queryset=qs)
+    if not filters.is_valid():
+        return None
+    if pk is not None:
+        return (
+            filters.qs.filter(pk=pk)
+            .values_list('api_modified', flat=True)
+            .first()
+        )
+
+    bounds = filters.time_bounds()
+    if bounds is not None:
+        return latest_issue_change(
+            bounds, filters.form.cleaned_data['variant_of']
+        )
+    return (
+        filters.qs.order_by('-api_modified')
+        .values_list('api_modified', flat=True)
+        .first()
+    )
 
 
-issue_last_modified = make_last_modified(
-    Issue,
-    queryset_getter=_issue_filter_queryset,
-)
-issue_etag = make_etag(
-    Issue,
-    queryset_getter=_issue_filter_queryset,
-)
+issue_last_modified = cached_last_modified(Issue, _issue_timestamp)
+issue_etag = etag_from_last_modified(issue_last_modified)
 
 ACTIVE_ISSUE_CREDIT_PREFETCH = Prefetch(
     'credits',
@@ -106,7 +123,7 @@ ISSUE_BROWSE_ORDERING = (
     'id',
 )
 ISSUE_MODIFIED_DELTA_ORDERING = (
-    'modified',
+    'api_modified',
     'id',
 )
 ISSUE_VARIANT_ORDERING = (
@@ -173,6 +190,24 @@ ISSUE_ON_SALE_SCHEMA_PARAMETERS = [
 ]
 
 
+class IssueFilterBackend(DjangoFilterBackend):
+    """Bound simple sync requests only when paging by modification time."""
+
+    def get_filterset(self, request, queryset, view):
+        """Only time-ordered pages can use a cutoff on the modified index."""
+        filters = super().get_filterset(request, queryset, view)
+        if (
+            view.action == 'list'
+            and filters.is_valid()
+            and filters.time_bounds()
+        ):
+            filters.delta_limit = view.paginator.delta_limit(request)
+            filters.by_id = (
+                view.paginator.cursor_query_param in request.query_params
+            )
+        return filters
+
+
 class IssueViewSet(GCDBaseViewSet):
     """Read-only issue endpoints for the public v2 API surface."""
 
@@ -182,6 +217,7 @@ class IssueViewSet(GCDBaseViewSet):
             'indicia_publisher',
             'variant_of',
         )
+        .annotate(api_modified=issue_modified())
         .prefetch_related(
             'brand_emblem',
             'keywords',
@@ -192,7 +228,7 @@ class IssueViewSet(GCDBaseViewSet):
         )
         .order_by(*ISSUE_BROWSE_ORDERING)
     )
-    filter_backends = (DjangoFilterBackend,)
+    filter_backends = (IssueFilterBackend,)
     filterset_class = IssueFilterSet
     pagination_class = V2IssuePageNumberPagination
 
@@ -211,6 +247,16 @@ class IssueViewSet(GCDBaseViewSet):
         ):
             queryset = queryset.order_by(*ISSUE_VARIANT_ORDERING)
         return queryset
+
+    def fetch_delta_page(self, window):
+        """Sort only IDs and times for the issues skipped by the offset.
+
+        The subquery retains all filters, ordering and the extra row used
+        for the next link. Load related objects for that page only, in the
+        same SQL statement and the same public order.
+        """
+        ids = materialized_ids(window.values('pk'))
+        return self.get_queryset().filter(pk__in=ids)
 
     def should_skip_exact_count(self, request):
         """Skip exact pagination counts for broad modified delta requests."""

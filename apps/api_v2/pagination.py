@@ -4,6 +4,7 @@
 """Pagination classes for the v2 API."""
 
 import hashlib
+from math import ceil
 
 from django.conf import settings
 from django.core.cache import cache
@@ -180,16 +181,13 @@ class V2DeltaPageNumberPagination(V2PageNumberPagination):
         if page_number in self.last_page_strings:
             return super().paginate_queryset(queryset, request, view=view)
 
-        try:
-            page_number = int(page_number)
-        except (TypeError, ValueError) as exc:
-            raise NotFound('Invalid page.') from exc
-        if page_number < 1:
-            raise NotFound('Invalid page.')
-        self._check_depth(page_number, page_size)
+        page_number = self._delta_page_number_for(page_number, page_size)
 
         offset = (page_number - 1) * page_size
-        window = list(queryset[offset : offset + page_size + 1])
+        window = queryset[offset : offset + page_size + 1]
+        if offset and hasattr(view, 'fetch_delta_page'):
+            window = view.fetch_delta_page(window)
+        window = list(window)
         if page_number > 1 and not window:
             raise NotFound('Invalid page.')
 
@@ -254,6 +252,17 @@ class V2DeltaPageNumberPagination(V2PageNumberPagination):
         }
         return paginated
 
+    def _delta_page_number_for(self, page_number, page_size):
+        """Validate the page before using its offset in a database query."""
+        try:
+            page_number = int(page_number)
+        except (TypeError, ValueError) as exc:
+            raise NotFound('Invalid page.') from exc
+        if page_number < 1:
+            raise NotFound('Invalid page.')
+        self._check_depth(page_number, page_size)
+        return page_number
+
     def _should_skip_exact_count(self, request, view):
         """Return whether the owning view requested no-count pagination."""
         if view is None or not hasattr(view, 'should_skip_exact_count'):
@@ -263,3 +272,18 @@ class V2DeltaPageNumberPagination(V2PageNumberPagination):
 
 class V2IssuePageNumberPagination(V2DeltaPageNumberPagination):
     """Issue pagination with an optional no-count delta mode."""
+
+    def delta_limit(self, request):
+        """Return the number of sorted matches needed, including lookahead."""
+        if self.cursor_query_param in request.query_params:
+            return None
+        size = self.get_page_size(request)
+        if not size:
+            return None
+        page = request.query_params.get(self.page_query_param, 1)
+        if page in self.last_page_strings:
+            # One row on the first forbidden page is enough for the
+            # regular depth check to reject "last". Every reachable last
+            # page still gets its exact count, including a partial page.
+            return ceil(MAX_PAGE_OFFSET / size) * size + 1
+        return self._delta_page_number_for(page, size) * size + 1

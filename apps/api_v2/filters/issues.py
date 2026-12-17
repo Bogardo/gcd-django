@@ -7,6 +7,7 @@ from datetime import date
 
 import django_filters
 from django.core.exceptions import ValidationError
+from django_filters.constants import EMPTY_VALUES
 
 from apps.api_v2.filters.common import (
     TIMESTAMP_FILTER_FIELDS,
@@ -14,8 +15,16 @@ from apps.api_v2.filters.common import (
     StrictBooleanFilter,
     TimestampFilterSet,
 )
+from apps.api_v2.utils.issue_modified import (
+    changed_issue_ids,
+    issue_modified,
+    upper_bounds,
+)
 from apps.gcd.models import Issue
 from apps.gcd.models.issue import issues_for_iso_week
+
+# Bound the cursor selectivity probe independently of the page depth limit.
+CURSOR_EDIT_THRESHOLD = 10_000
 
 
 def validate_iso_week(value):
@@ -41,9 +50,70 @@ def validate_iso_week(value):
         ) from exc
 
 
+class IssueModifiedFilter(django_filters.IsoDateTimeFilter):
+    """Apply the existing date filters to the issue and its covers."""
+
+    def filter(self, qs, value):
+        """Match any source for lower bounds and all for upper bounds."""
+        if value in EMPTY_VALUES:
+            return qs
+        if self.lookup_expr in ('gt', 'gte'):
+            bounds = {'modified__' + self.lookup_expr: value}
+            return qs.filter(pk__in=changed_issue_ids(**bounds))
+        return qs.alias(change_time=issue_modified()).filter(
+            **{'change_time__' + self.lookup_expr: value}
+        )
+
+
 class IssueFilterSet(TimestampFilterSet):
     """Filters for issue list endpoints."""
 
+    delta_limit = None
+    by_id = False
+
+    def time_bounds(self):
+        """Return time bounds for requests scoped only by time and variant."""
+        active = {
+            k: v
+            for k, v in self.form.cleaned_data.items()
+            if v not in EMPTY_VALUES
+        }
+        active.pop('variant_of', None)
+        if all(k.startswith('modified__') for k in active):
+            return active
+        return None
+
+    def filter_queryset(self, queryset):
+        """Consider all time bounds together before limiting candidates."""
+        bounds = self.time_bounds()
+        if not bounds or (self.delta_limit is None and not self.by_id):
+            return super().filter_queryset(queryset)
+
+        variant = self.form.cleaned_data['variant_of']
+        if variant is not None:
+            queryset = queryset.filter(variant_of__isnull=not variant)
+        # For a dense cursor range, walk the primary key directly. For a
+        # sparse range, use the time indexes to avoid scanning every ID.
+        if self.by_id:
+            edits = Issue.objects.filter(deleted=False, **bounds)
+            if edits.order_by()[CURSOR_EDIT_THRESHOLD:].exists():
+                return queryset.filter(
+                    **{'api_' + k: v for k, v in bounds.items()}
+                )
+        upper = {'api_' + k: v for k, v in upper_bounds(bounds).items()}
+        ids = changed_issue_ids(
+            limit=self.delta_limit, variant=variant, **bounds
+        )
+        return queryset.filter(pk__in=ids, **upper)
+
+    modified__gt = IssueModifiedFilter(field_name='modified', lookup_expr='gt')
+    modified__gte = IssueModifiedFilter(
+        field_name='modified', lookup_expr='gte'
+    )
+    modified__lt = IssueModifiedFilter(field_name='modified', lookup_expr='lt')
+    modified__lte = IssueModifiedFilter(
+        field_name='modified', lookup_expr='lte'
+    )
     series = IntegerFilter(field_name='series_id')
     variant_of = StrictBooleanFilter(method='filter_variant_of')
     key_date__gt = django_filters.CharFilter(

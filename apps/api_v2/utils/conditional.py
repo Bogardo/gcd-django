@@ -66,13 +66,7 @@ def make_last_modified(model, *, soft_delete=True, queryset_getter=None):
     passes to the generated function and must return a queryset.
     """
 
-    def _last_modified(request, pk=None, **kwargs):
-        if pk is not None and not pk_is_valid(model, pk):
-            return None
-        cache = _request_cache(request)
-        key = None if cache is None else _cache_key(model, request, pk)
-        if key is not None and key in cache:
-            return cache[key]
+    def _lookup(request, pk=None, **kwargs):
         if queryset_getter is None:
             qs = model._default_manager.all()
         else:
@@ -92,6 +86,22 @@ def make_last_modified(model, *, soft_delete=True, queryset_getter=None):
                 .values_list('modified', flat=True)
                 .first()
             )
+        return latest
+
+    return cached_last_modified(model, _lookup)
+
+
+def cached_last_modified(model, lookup):
+    """Share one timestamp lookup between the two conditional headers."""
+
+    def _last_modified(request, pk=None, **kwargs):
+        if pk is not None and not pk_is_valid(model, pk):
+            return None
+        cache = _request_cache(request)
+        key = None if cache is None else _cache_key(model, request, pk)
+        if key is not None and key in cache:
+            return cache[key]
+        latest = lookup(request, pk=pk, **kwargs)
         if key is not None:
             cache[key] = latest
         return latest
@@ -114,6 +124,12 @@ def make_etag(model, *, soft_delete=True, queryset_getter=None):
         queryset_getter=queryset_getter,
     )
 
+    return etag_from_last_modified(last_modified_getter)
+
+
+def etag_from_last_modified(last_modified_getter):
+    """Build the standard path-based ETag from a timestamp callable."""
+
     def _etag(request, pk=None, **kwargs):
         latest = last_modified_getter(request, pk=pk, **kwargs)
         if pk is not None and latest is None:
@@ -126,8 +142,10 @@ def make_etag(model, *, soft_delete=True, queryset_getter=None):
 
 
 __all__ = [
+    'cached_last_modified',
     'condition',
     'etag',
+    'etag_from_last_modified',
     'last_modified',
     'make_etag',
     'make_last_modified',
